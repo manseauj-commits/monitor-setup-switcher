@@ -1,0 +1,836 @@
+"""Profile management window (tkinter)."""
+import tkinter as tk
+from tkinter import simpledialog, messagebox
+
+from PIL import Image, ImageDraw, ImageTk
+
+import audio
+import hotkeys
+import monitors
+import profiles
+import startup
+
+_window = None
+
+# ── Palette ───────────────────────────────────────────────────────────────────
+_BG      = '#1A1A1A'   # window / outer background
+_PANEL   = '#242424'   # listbox / detail panels
+_SURFACE = '#2E2E2E'   # button surface
+_HOV     = '#3A3A3A'   # button hover
+_PRESS   = '#0078D4'   # accent / pressed
+_BORDER  = '#3A3A3A'   # panel border
+_TEXT    = '#F0F0F0'
+_DIM     = '#888888'
+_OK      = '#3DDC6A'
+_WARN    = '#FFA040'
+_ACCENT  = '#0078D4'
+_SEL_BG  = '#0078D4'
+_SEL_FG  = '#FFFFFF'
+
+
+# ── Reusable styled button ────────────────────────────────────────────────────
+
+def _button(parent, text, command, accent=False):
+    bg = _PRESS if accent else _SURFACE
+    hv = '#1A6BBF' if accent else _HOV
+    lbl = tk.Label(
+        parent, text=text, font=('Segoe UI', 9),
+        bg=bg, fg=_TEXT, padx=12, pady=5,
+        cursor='hand2', relief='flat',
+    )
+    lbl.bind('<Button-1>', lambda _e: command())
+    lbl.bind('<Enter>',    lambda _e: lbl.configure(bg=hv))
+    lbl.bind('<Leave>',    lambda _e: lbl.configure(bg=bg))
+    return lbl
+
+
+# ── Error dialog (unchanged behaviour) ───────────────────────────────────────
+
+def show_error(title, message, parent=None):
+    dlg = tk.Toplevel(parent)
+    dlg.title(title)
+    dlg.configure(bg=_BG)
+    dlg.resizable(False, False)
+    dlg.grab_set()
+
+    tk.Label(dlg, text=message, font=('Segoe UI', 9), justify='left',
+             wraplength=380, padx=16, pady=14,
+             bg=_BG, fg=_TEXT).pack()
+
+    sep = tk.Frame(dlg, height=1, bg=_BORDER)
+    sep.pack(fill='x')
+
+    bar = tk.Frame(dlg, bg=_BG)
+    bar.pack(fill='x', padx=12, pady=10)
+
+    def copy():
+        dlg.clipboard_clear()
+        dlg.clipboard_append(message)
+
+    _button(bar, 'Copy', copy).pack(side='left')
+    _button(bar, 'OK', dlg.destroy, accent=True).pack(side='right')
+
+    dlg.bind('<Return>', lambda _e: dlg.destroy())
+    dlg.wait_window()
+
+
+# ── Main window ───────────────────────────────────────────────────────────────
+
+def open_edit_dialog(parent_win, profile_name, on_saved):
+    """Dialog for manually editing every field of a saved profile."""
+    p = profiles.load()
+    if profile_name not in p:
+        return
+    prof = p[profile_name]
+
+    dlg = tk.Toplevel(parent_win)
+    dlg.title(f'Edit — {profile_name}')
+    dlg.configure(bg=_BG)
+    dlg.geometry('520x540')
+    dlg.resizable(True, True)
+    dlg.grab_set()
+
+    # ── Scrollable body ───────────────────────────────────────────────────────
+    body = tk.Frame(dlg, bg=_BG)
+    body.pack(fill='both', expand=True)
+
+    canvas = tk.Canvas(body, bg=_BG, bd=0, highlightthickness=0)
+    vsb = tk.Scrollbar(body, orient='vertical', command=canvas.yview)
+    canvas.configure(yscrollcommand=vsb.set)
+    vsb.pack(side='right', fill='y')
+    canvas.pack(side='left', fill='both', expand=True)
+
+    inner = tk.Frame(canvas, bg=_BG)
+    cw = canvas.create_window((0, 0), window=inner, anchor='nw')
+    inner.bind('<Configure>', lambda _e: canvas.configure(scrollregion=canvas.bbox('all')))
+    canvas.bind('<Configure>', lambda e: canvas.itemconfig(cw, width=e.width))
+    canvas.bind('<MouseWheel>', lambda e: canvas.yview_scroll(int(-1 * e.delta / 120), 'units'))
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+    _ORIENT_NAMES = ['Landscape', 'Portrait', 'Landscape (flipped)', 'Portrait (flipped)']
+    _ORIENT_IDX   = {n: i for i, n in enumerate(_ORIENT_NAMES)}
+
+    def _lbl(parent, text, small=False):
+        return tk.Label(parent, text=text, bg=_PANEL, fg=_DIM,
+                        font=('Segoe UI', 8 if small else 9))
+
+    def _entry(parent, var, width=7):
+        return tk.Entry(parent, textvariable=var, width=width,
+                        bg=_SURFACE, fg=_TEXT, insertbackground=_TEXT,
+                        relief='flat', font=('Segoe UI', 9),
+                        highlightbackground=_BORDER, highlightthickness=1)
+
+    def _option_menu(parent, var, options):
+        om = tk.OptionMenu(parent, var, *options)
+        om.configure(bg=_SURFACE, fg=_TEXT, activebackground=_HOV,
+                     activeforeground=_TEXT, relief='flat', bd=0,
+                     font=('Segoe UI', 9), highlightthickness=0)
+        om['menu'].configure(tearoff=0, bg=_SURFACE, fg=_TEXT,
+                             activebackground=_PRESS, activeforeground='#FFFFFF')
+        return om
+
+    # ── Monitor cards ─────────────────────────────────────────────────────────
+    mon_vars   = {}   # dev_name -> field vars
+    primary_var = tk.StringVar()
+
+    if 'monitors' in prof:
+        tk.Label(inner, text='MONITORS', font=('Segoe UI', 8, 'bold'),
+                 bg=_BG, fg=_DIM).pack(anchor='w', padx=14, pady=(12, 4))
+
+        for dev_name, m in prof['monitors'].items():
+            if m.get('primary'):
+                primary_var.set(dev_name)
+
+            card = tk.Frame(inner, bg=_PANEL,
+                            highlightbackground=_BORDER, highlightthickness=1)
+            card.pack(fill='x', padx=12, pady=4)
+
+            tk.Label(card, text=dev_name, font=('Segoe UI', 8, 'bold'),
+                     bg=_PANEL, fg=_DIM).pack(anchor='w', padx=10, pady=(8, 0))
+            tk.Label(card, text=m.get('description', ''),
+                     font=('Segoe UI', 9), bg=_PANEL, fg=_TEXT).pack(anchor='w', padx=10)
+
+            grid = tk.Frame(card, bg=_PANEL)
+            grid.pack(fill='x', padx=10, pady=6)
+
+            v = {}
+            # Row 0 labels / Row 1 fields: Width, Height, Refresh
+            for col, (label, key) in enumerate([('Width', 'width'), ('Height', 'height'), ('Refresh Hz', 'refresh')]):
+                pad_l = 0 if col == 0 else 10
+                _lbl(grid, label, small=True).grid(row=0, column=col, sticky='w', padx=(pad_l, 2))
+                sv = tk.StringVar(value=str(m.get(key, '')))
+                _entry(grid, sv).grid(row=1, column=col, sticky='w', padx=(pad_l, 2), pady=(2, 6))
+                v[key] = sv
+
+            # Row 2 labels / Row 3 fields: Pos X, Pos Y, Orientation
+            for col, (label, key) in enumerate([('Pos X', 'x'), ('Pos Y', 'y')]):
+                pad_l = 0 if col == 0 else 10
+                _lbl(grid, label, small=True).grid(row=2, column=col, sticky='w', padx=(pad_l, 2))
+                sv = tk.StringVar(value=str(m.get(key, '0')))
+                _entry(grid, sv).grid(row=3, column=col, sticky='w', padx=(pad_l, 2), pady=(2, 6))
+                v[key] = sv
+
+            orient_sv = tk.StringVar(value=_ORIENT_NAMES[m.get('orientation', 0)])
+            _lbl(grid, 'Orientation', small=True).grid(row=2, column=2, sticky='w', padx=(10, 2))
+            _option_menu(grid, orient_sv, _ORIENT_NAMES).grid(
+                row=3, column=2, sticky='w', padx=(10, 0), pady=(2, 6))
+            v['orientation_var'] = orient_sv
+
+            # Primary radio + Active checkbox
+            checks = tk.Frame(card, bg=_PANEL)
+            checks.pack(fill='x', padx=10, pady=(0, 10))
+            tk.Radiobutton(checks, text='Primary', variable=primary_var, value=dev_name,
+                           bg=_PANEL, fg=_TEXT, selectcolor=_SURFACE,
+                           activebackground=_PANEL, activeforeground=_TEXT,
+                           font=('Segoe UI', 9)).pack(side='left', padx=(0, 16))
+            active_bv = tk.BooleanVar(value=m.get('active', True))
+            tk.Checkbutton(checks, text='Active', variable=active_bv,
+                           bg=_PANEL, fg=_TEXT, selectcolor=_SURFACE,
+                           activebackground=_PANEL, activeforeground=_TEXT,
+                           font=('Segoe UI', 9)).pack(side='left')
+            v['active_var'] = active_bv
+            mon_vars[dev_name] = v
+
+    # ── Audio card ────────────────────────────────────────────────────────────
+    audio_device_var = tk.StringVar()
+    audio_devices    = []
+
+    if 'audio' in prof:
+        tk.Label(inner, text='AUDIO', font=('Segoe UI', 8, 'bold'),
+                 bg=_BG, fg=_DIM).pack(anchor='w', padx=14, pady=(8, 4))
+
+        acard = tk.Frame(inner, bg=_PANEL,
+                         highlightbackground=_BORDER, highlightthickness=1)
+        acard.pack(fill='x', padx=12, pady=4)
+
+        audio_devices = audio.get_all_playback()
+        current_id   = prof['audio'].get('id', '')
+        names        = [d['name'] for d in audio_devices] or ['(no devices found)']
+        matched      = next((d['name'] for d in audio_devices if d['id'] == current_id),
+                            prof['audio'].get('name', names[0]))
+        audio_device_var.set(matched if matched in names else names[0])
+
+        arow = tk.Frame(acard, bg=_PANEL)
+        arow.pack(fill='x', padx=10, pady=10)
+        _lbl(arow, 'Default playback device', small=True).pack(anchor='w', pady=(0, 4))
+        _option_menu(arow, audio_device_var, names).pack(fill='x')
+
+    # ── Save / Cancel ─────────────────────────────────────────────────────────
+    tk.Frame(dlg, height=1, bg=_BORDER).pack(fill='x')
+    btn_bar = tk.Frame(dlg, bg=_BG)
+    btn_bar.pack(fill='x', padx=12, pady=8)
+
+    def _save():
+        new_mons = {}
+        if 'monitors' in prof:
+            prim = primary_var.get()
+            for dev_name, v in mon_vars.items():
+                try:
+                    new_mons[dev_name] = {
+                        'description': prof['monitors'][dev_name].get('description', ''),
+                        'width':       int(v['width'].get()),
+                        'height':      int(v['height'].get()),
+                        'refresh':     int(v['refresh'].get()),
+                        'x':           int(v['x'].get()),
+                        'y':           int(v['y'].get()),
+                        'orientation': _ORIENT_IDX.get(v['orientation_var'].get(), 0),
+                        'primary':     dev_name == prim,
+                        'active':      v['active_var'].get(),
+                    }
+                except ValueError:
+                    show_error('Invalid value',
+                               f'{dev_name}: all numeric fields must be integers.',
+                               parent=dlg)
+                    return
+
+        latest = profiles.load()
+        latest[profile_name] = {k: v for k, v in prof.items()}  # preserve dpi etc.
+        if new_mons:
+            latest[profile_name]['monitors'] = new_mons
+        if 'audio' in prof and audio_devices:
+            chosen = audio_device_var.get()
+            dev = next((d for d in audio_devices if d['name'] == chosen), None)
+            if dev:
+                latest[profile_name]['audio'] = {'id': dev['id'], 'name': dev['name']}
+        profiles.save(latest)
+        on_saved()
+        dlg.destroy()
+
+    _button(btn_bar, 'Cancel', dlg.destroy).pack(side='left')
+    _button(btn_bar, 'Save', _save, accent=True).pack(side='right')
+    dlg.wait_window()
+
+
+def show_window(root, on_profiles_changed=None, on_quit=None):
+    global _window
+    if _window is not None:
+        try:
+            if _window.winfo_exists():
+                _window.lift()
+                _window.focus_force()
+                return
+        except Exception:
+            pass
+    _window = _build_window(root, on_profiles_changed, on_quit)
+
+
+def _draw_monitor_diagram(canvas, mon_config):
+    """Render a scaled monitor-layout diagram onto *canvas*."""
+    canvas.delete('all')
+    canvas.update_idletasks()
+    cw, ch = canvas.winfo_width(), canvas.winfo_height()
+    if cw <= 1 or ch <= 1:
+        return
+
+    active = {k: v for k, v in mon_config.items() if v.get('active', True)}
+    if not active:
+        canvas.create_text(cw // 2, ch // 2, text='No active monitors',
+                           fill=_DIM, font=('Segoe UI', 9))
+        return
+
+    min_x = min(m['x'] for m in active.values())
+    min_y = min(m['y'] for m in active.values())
+    max_x = max(m['x'] + m['width']  for m in active.values())
+    max_y = max(m['y'] + m['height'] for m in active.values())
+    span_x, span_y = max_x - min_x or 1, max_y - min_y or 1
+
+    pad = 20
+    scale = min((cw - 2 * pad) / span_x, (ch - 2 * pad) / span_y)
+    ox = pad + ((cw - 2 * pad) - span_x * scale) / 2 - min_x * scale
+    oy = pad + ((ch - 2 * pad) - span_y * scale) / 2 - min_y * scale
+
+    for m in sorted(active.values(), key=lambda x: not x.get('primary')):
+        x1 = ox + m['x'] * scale
+        y1 = oy + m['y'] * scale
+        x2 = x1 + m['width']  * scale
+        y2 = y1 + m['height'] * scale
+        bw, bh = x2 - x1, y2 - y1
+
+        primary = m.get('primary', False)
+        fill    = '#1B3A5C' if primary else '#232323'
+        stroke  = '#3A8FD8' if primary else '#404040'
+
+        # Drop shadow
+        canvas.create_rectangle(x1 + 3, y1 + 3, x2 + 3, y2 + 3,
+                                 fill='#0D0D0D', outline='')
+        # Monitor body
+        canvas.create_rectangle(x1, y1, x2, y2, fill=fill, outline=stroke, width=1)
+
+        # Stand (only if tall enough to draw)
+        if bh > 24 and bw > 20:
+            sw = max(bw * 0.15, 6)
+            canvas.create_rectangle(
+                (x1 + x2) / 2 - sw / 2, y2,
+                (x1 + x2) / 2 + sw / 2, y2 + max(bh * 0.08, 3),
+                fill=stroke, outline='')
+            canvas.create_rectangle(
+                (x1 + x2) / 2 - sw, y2 + max(bh * 0.08, 3),
+                (x1 + x2) / 2 + sw, y2 + max(bh * 0.08, 3) + 2,
+                fill=stroke, outline='')
+
+        mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+        if bw > 36 and bh > 18:
+            res = f"{m['width']}×{m['height']}"
+            hz  = f"{m['refresh']} Hz"
+            canvas.create_text(mx, my - (7 if bh > 32 else 0),
+                               text=res, fill=_TEXT, font=('Segoe UI', 7), anchor='center')
+            if bh > 32:
+                canvas.create_text(mx, my + 7,
+                                   text=hz, fill='#6699BB', font=('Segoe UI', 6), anchor='center')
+
+
+def _make_header_icon(size=28):
+    img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = size / 32
+    # Left monitor
+    lw = int(max(1, round(s)))
+    d.rectangle([round(1*s), round(4*s), round(13*s), round(20*s)],
+                fill='#0D1117', outline='#0078D4', width=lw)
+    d.rectangle([round(2*s+lw), round(5*s+lw), round(13*s-lw), round(20*s-lw)],
+                fill='#0F2A45')
+    d.rectangle([round(6*s), round(20*s), round(8*s), round(24*s)], fill='#555555')
+    d.rectangle([round(4*s), round(24*s), round(10*s), round(26*s)], fill='#555555')
+    # Right monitor
+    d.rectangle([round(19*s), round(4*s), round(31*s), round(20*s)],
+                fill='#0D1117', outline='#0078D4', width=lw)
+    d.rectangle([round(19*s+lw), round(5*s+lw), round(31*s-lw), round(20*s-lw)],
+                fill='#0F2A45')
+    d.rectangle([round(24*s), round(20*s), round(26*s), round(24*s)], fill='#555555')
+    d.rectangle([round(22*s), round(24*s), round(28*s), round(26*s)], fill='#555555')
+    return ImageTk.PhotoImage(img)
+
+
+def _build_window(root, on_profiles_changed, on_quit=None):
+    win = tk.Toplevel(root)
+    win.title('Setup Switcher')
+    win.geometry('760x500')
+    win.minsize(560, 380)
+    win.configure(bg=_BG)
+
+    # ── Header ────────────────────────────────────────────────────────────────
+    hdr = tk.Frame(win, bg='#111111')
+    hdr.pack(side='top', fill='x')
+    _hdr_icon = _make_header_icon(28)
+    hdr_lbl = tk.Label(hdr, text='  Setup Switcher', image=_hdr_icon, compound='left',
+                       font=('Segoe UI', 11, 'bold'),
+                       bg='#111111', fg=_TEXT, padx=16, pady=10)
+    hdr_lbl.image = _hdr_icon  # prevent GC
+    hdr_lbl.pack(side='left')
+
+    # ── Footer (packed before content so expand=True doesn't swallow it) ──────
+    status_var = tk.StringVar()
+    status_lbl = tk.Label(win, textvariable=status_var, font=('Segoe UI', 9),
+                          anchor='w', padx=14, pady=3, bg=_BG, fg=_DIM)
+    status_lbl.pack(side='bottom', fill='x')
+
+    bottom = tk.Frame(win, bg=_BG)
+    bottom.pack(side='bottom', fill='x', padx=12, pady=(8, 4))
+
+    tk.Frame(win, height=1, bg=_BORDER).pack(side='bottom', fill='x')
+
+    _safter = [None]
+
+    def _set_status(msg, color=_DIM):
+        if _safter[0]:
+            win.after_cancel(_safter[0])
+        status_var.set(msg)
+        status_lbl.configure(fg=color)
+        _safter[0] = win.after(5000, lambda: status_var.set(''))
+
+    # ── Audio quick-select strip ──────────────────────────────────────────────
+    tk.Frame(win, height=1, bg=_BORDER).pack(side='top', fill='x')
+    astrip = tk.Frame(win, bg='#1E1E1E')
+    astrip.pack(side='top', fill='x', padx=12, pady=5)
+
+    tk.Label(astrip, text='AUDIO', font=('Segoe UI', 7, 'bold'),
+             bg='#1E1E1E', fg=_DIM).pack(side='left', padx=(0, 10))
+
+    _adevices    = audio.get_all_playback()
+    _anames      = [d['name'] for d in _adevices] if _adevices else ['(no devices found)']
+    _acur_id     = audio.get_current().get('id', '')
+    _acur_name   = next((d['name'] for d in _adevices if d['id'] == _acur_id), _anames[0])
+    audio_sel_var = tk.StringVar(value=_acur_name)
+
+    aom = tk.OptionMenu(astrip, audio_sel_var, *_anames)
+    aom.configure(bg=_SURFACE, fg=_TEXT, activebackground=_HOV, activeforeground=_TEXT,
+                  relief='flat', bd=0, font=('Segoe UI', 9), highlightthickness=0)
+    aom['menu'].configure(tearoff=0, bg=_SURFACE, fg=_TEXT,
+                          activebackground=_PRESS, activeforeground='#FFFFFF')
+    aom.pack(side='left', padx=(0, 8))
+
+    def _apply_audio_strip():
+        chosen = audio_sel_var.get()
+        dev = next((d for d in _adevices if d['name'] == chosen), None)
+        if dev:
+            err = audio.apply(dev)
+            _set_status(f'Audio error: {err}', _WARN) if err else _set_status(f'Audio → "{chosen}".', _OK)
+
+    _button(astrip, 'Set', _apply_audio_strip).pack(side='left')
+    tk.Frame(win, height=1, bg=_BORDER).pack(side='top', fill='x')
+
+    _audio_poll_id = [None]
+
+    def _poll_audio():
+        new_devices = audio.get_all_playback()
+        new_names = [d['name'] for d in new_devices] if new_devices else ['(no devices found)']
+        if new_names != _anames:
+            _adevices[:] = new_devices
+            _anames[:] = new_names
+            menu = aom['menu']
+            menu.delete(0, 'end')
+            for n in _anames:
+                menu.add_command(label=n, command=lambda v=n: audio_sel_var.set(v))
+            if audio_sel_var.get() not in _anames:
+                audio_sel_var.set(_anames[0] if _anames else '')
+        cur_id = audio.get_current().get('id', '')
+        cur_name = next((d['name'] for d in _adevices if d['id'] == cur_id), '')
+        if cur_name and cur_name != audio_sel_var.get():
+            audio_sel_var.set(cur_name)
+        _audio_poll_id[0] = win.after(2000, _poll_audio)
+
+    _audio_poll_id[0] = win.after(2000, _poll_audio)
+
+    # ── Content (left + right panes) ──────────────────────────────────────────
+    content = tk.Frame(win, bg=_BG)
+    content.pack(side='top', fill='both', expand=True, padx=10, pady=10)
+    content.columnconfigure(1, weight=1)
+    content.rowconfigure(0, weight=1)
+
+    # ── Left: canvas-based profile list ───────────────────────────────────────
+    left_panel = tk.Frame(content, bg=_PANEL,
+                          highlightbackground=_BORDER, highlightthickness=1)
+    left_panel.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+    left_panel.rowconfigure(1, weight=1)
+    left_panel.columnconfigure(0, weight=1)
+
+    tk.Label(left_panel, text='PROFILES', font=('Segoe UI', 7, 'bold'),
+             bg=_PANEL, fg=_DIM, padx=10, pady=8).grid(row=0, column=0,
+             columnspan=2, sticky='w')
+
+    _ITEM_H   = 56
+    _items    = []          # sorted profile names
+    _prof_db  = {}          # name -> prof dict
+    _selected = [None]
+    _hover    = [None]
+
+    cv_list = tk.Canvas(left_panel, bg=_PANEL, bd=0, highlightthickness=0,
+                        width=200)
+    cv_list.grid(row=1, column=0, sticky='nsew', pady=(0, 4))
+
+    _drawing = [False]
+
+    def _list_draw():
+        if _drawing[0]:
+            return
+        w = cv_list.winfo_width()
+        if w <= 1:                      # not yet laid out — wait for Configure
+            return
+        _drawing[0] = True
+        try:
+            cv_list.delete('all')
+            cv_list.configure(scrollregion=(0, 0, w, max(len(_items) * _ITEM_H, 1)))
+            for i, name in enumerate(_items):
+                y    = i * _ITEM_H
+                sel  = name == _selected[0]
+                hov  = name == _hover[0]
+                bg   = '#2C2C2C' if sel else (_SURFACE if hov else _PANEL)
+                cv_list.create_rectangle(0, y, w, y + _ITEM_H, fill=bg, outline='')
+                if sel:
+                    cv_list.create_rectangle(0, y + 6, 3, y + _ITEM_H - 6,
+                                             fill=_ACCENT, outline='')
+                cv_list.create_text(
+                    14, y + _ITEM_H // 2 - 8, anchor='w', text=name,
+                    fill=_TEXT, font=('Segoe UI', 10, 'bold' if sel else ''))
+                prof  = _prof_db.get(name, {})
+                n_m   = sum(1 for m in prof.get('monitors', {}).values() if m.get('active', True))
+                aname = prof.get('audio', {}).get('name', '')
+                short = (aname[:18] + '…') if len(aname) > 20 else aname
+                sub   = f"{n_m} monitor{'s' if n_m != 1 else ''}"
+                if short:
+                    sub += f"  ·  {short}"
+                cv_list.create_text(
+                    14, y + _ITEM_H // 2 + 8, anchor='w', text=sub,
+                    fill='#555555' if not sel else '#7799AA',
+                    font=('Segoe UI', 8))
+                cv_list.create_line(10, y + _ITEM_H - 1, w - 10, y + _ITEM_H - 1,
+                                    fill=_BORDER)
+        finally:
+            _drawing[0] = False
+
+    def _list_idx(y):
+        return int(cv_list.canvasy(y) / _ITEM_H)
+
+    def _list_click(e):
+        idx = _list_idx(e.y)
+        if 0 <= idx < len(_items):
+            _selected[0] = _items[idx]
+            _list_draw()
+            _show_details(_selected[0])
+
+    def _list_double(_e):
+        cmd_apply()
+
+    def _list_motion(e):
+        idx    = _list_idx(e.y)
+        new_hv = _items[idx] if 0 <= idx < len(_items) else None
+        if new_hv != _hover[0]:
+            _hover[0] = new_hv
+            _list_draw()
+
+    def _list_leave(_e):
+        _hover[0] = None
+        _list_draw()
+
+    cv_list.bind('<Button-1>',        _list_click)
+    cv_list.bind('<Double-Button-1>', _list_double)
+    cv_list.bind('<Motion>',          _list_motion)
+    cv_list.bind('<Leave>',           _list_leave)
+    cv_list.bind('<Configure>',       lambda _e: cv_list.after_idle(_list_draw))
+    cv_list.bind('<MouseWheel>',
+                 lambda e: cv_list.yview_scroll(int(-1 * e.delta / 120), 'units'))
+
+    def _selected_name():
+        return _selected[0]
+
+    # ── Right: detail panel ───────────────────────────────────────────────────
+    right_panel = tk.Frame(content, bg=_PANEL,
+                           highlightbackground=_BORDER, highlightthickness=1)
+    right_panel.grid(row=0, column=1, sticky='nsew')
+
+    tk.Label(right_panel, text='DETAILS', font=('Segoe UI', 7, 'bold'),
+             bg=_PANEL, fg=_DIM, padx=10, pady=8).pack(anchor='w')
+
+    # Monitor layout diagram
+    diag = tk.Canvas(right_panel, height=140, bg='#111111',
+                     bd=0, highlightthickness=0)
+    diag.pack(fill='x', padx=8, pady=(0, 6))
+
+    tk.Frame(right_panel, height=1, bg=_BORDER).pack(fill='x', padx=8)
+
+    _ORIENT = {0: 'Landscape', 1: 'Portrait',
+               2: 'Landscape (flipped)', 3: 'Portrait (flipped)'}
+
+    detail_font = ('Cascadia Code', 9) if _font_exists('Cascadia Code') else ('Consolas', 9)
+    detail = tk.Text(
+        right_panel, font=detail_font, state='disabled',
+        bg=_PANEL, fg=_TEXT, relief='flat', bd=0, highlightthickness=0,
+        wrap='word', padx=12, pady=8, insertbackground=_TEXT,
+    )
+    detail.pack(fill='both', expand=True)
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+    def refresh_list(select_name=None):
+        p = profiles.load()
+        _items.clear()
+        _prof_db.clear()
+        for name in sorted(p):
+            _items.append(name)
+            _prof_db[name] = p[name]
+        if select_name and select_name in _items:
+            _selected[0] = select_name
+            _show_details(select_name)
+        else:
+            _selected[0] = _selected[0] if _selected[0] in _items else None
+            _show_details(_selected[0])
+        _list_draw()
+
+    def _show_details(name):
+        # Clear diagram
+        diag.delete('all')
+        detail.configure(state='normal')
+        detail.delete('1.0', 'end')
+        if name is None:
+            detail.configure(state='disabled')
+            return
+        prof = _prof_db.get(name, {})
+
+        # Draw diagram
+        if 'monitors' in prof:
+            diag.update_idletasks()
+            _draw_monitor_diagram(diag, prof['monitors'])
+
+        # Text details
+        detail.tag_configure('head',  font=('Segoe UI', 8, 'bold'), foreground=_DIM,
+                             spacing1=6, spacing3=4)
+        detail.tag_configure('row',   font=detail_font, foreground=_TEXT, spacing1=1)
+        detail.tag_configure('sub',   font=('Segoe UI', 8), foreground='#666666',
+                             spacing1=1, lmargin1=16, lmargin2=16)
+
+        if 'monitors' in prof:
+            detail.insert('end', 'MONITORS\n', 'head')
+            for dev, m in prof['monitors'].items():
+                pri  = '  ●' if m.get('primary') else ''
+                tag  = '  [off]' if not m.get('active', True) else ''
+                detail.insert('end', f"  {m.get('description', dev)}{pri}{tag}\n", 'row')
+                if m.get('active', True):
+                    orient = _ORIENT.get(m.get('orientation', 0), '')
+                    detail.insert('end',
+                        f"    {m['width']}×{m['height']} @ {m['refresh']} Hz"
+                        f"    {orient}    ({m['x']}, {m['y']})\n", 'sub')
+
+        if 'audio' in prof:
+            a = prof['audio']
+            detail.insert('end', '\nAUDIO\n', 'head')
+            detail.insert('end', f"  {a.get('name', a.get('id', '—'))}\n", 'row')
+
+        hk = prof.get('hotkey', '')
+        detail.insert('end', '\nHOTKEY\n', 'head')
+        detail.insert('end', f"  {hk if hk else '(none)'}\n", 'row')
+
+        detail.configure(state='disabled')
+
+    # ── Commands ──────────────────────────────────────────────────────────────
+    def cmd_save():
+        name = simpledialog.askstring('Save Profile', 'Profile name:', parent=win)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        p = profiles.load()
+        p[name] = {'monitors': monitors.get_current(),
+                   'dpi': monitors.get_dpi(), 'audio': audio.get_current()}
+        profiles.save(p)
+        refresh_list(select_name=name)
+        if on_profiles_changed:
+            on_profiles_changed()
+        _set_status(f'Saved "{name}".', _DIM)
+
+    def cmd_apply():
+        name = _selected_name()
+        if not name:
+            _set_status('Select a profile first.', _DIM)
+            return
+        prof = _prof_db.get(name, {})
+        errs = []
+        if 'monitors' in prof:
+            errs.extend(monitors.apply(prof['monitors'], prof.get('dpi')))
+        if 'audio' in prof:
+            err = audio.apply(prof['audio'])
+            if err:
+                errs.append(err)
+        if errs:
+            _set_status(f'"{name}" applied with warnings.', _WARN)
+            show_error('Applied with warnings', '\n'.join(errs), parent=win)
+        else:
+            _set_status(f'"{name}" applied successfully.', _OK)
+
+    def cmd_rename():
+        name = _selected_name()
+        if not name:
+            return
+        new = simpledialog.askstring('Rename', f'New name for "{name}":',
+                                     initialvalue=name, parent=win)
+        if not new or not new.strip() or new.strip() == name:
+            return
+        new = new.strip()
+        p = profiles.load()
+        p[new] = p.pop(name)
+        profiles.save(p)
+        refresh_list(select_name=new)
+        if on_profiles_changed:
+            on_profiles_changed()
+
+    def cmd_delete():
+        name = _selected_name()
+        if not name:
+            return
+        if not messagebox.askyesno('Delete', f'Delete "{name}"?', parent=win):
+            return
+        p = profiles.load()
+        p.pop(name, None)
+        profiles.save(p)
+        _selected[0] = None
+        refresh_list()
+        if on_profiles_changed:
+            on_profiles_changed()
+
+    def cmd_edit():
+        name = _selected_name()
+        if not name:
+            _set_status('Select a profile first.', _DIM)
+            return
+        open_edit_dialog(win, name,
+                         on_saved=lambda: (refresh_list(select_name=name),
+                                           on_profiles_changed and on_profiles_changed()))
+
+    def cmd_hotkey():
+        name = _selected_name()
+        if not name:
+            _set_status('Select a profile first.', _DIM)
+            return
+        if not hotkeys.is_available():
+            show_error(
+                'Hotkeys unavailable',
+                'The "keyboard" package is not installed.\n\nRun:  pip install keyboard',
+                parent=win,
+            )
+            return
+
+        dlg = tk.Toplevel(win)
+        dlg.title('Assign Hotkey')
+        dlg.configure(bg=_BG)
+        dlg.geometry('340x150')
+        dlg.resizable(False, False)
+        dlg.grab_set()
+
+        msg_var = tk.StringVar(value=f'Press a key to assign to "{name}"…\n(Esc to cancel  ·  Delete to clear)')
+        tk.Label(dlg, textvariable=msg_var, font=('Segoe UI', 10),
+                 bg=_BG, fg=_TEXT, justify='center', wraplength=300,
+                 pady=20).pack(expand=True)
+
+        cancelled = [False]
+
+        def _on_key(key_name):
+            if cancelled[0]:
+                return
+            if key_name is None:
+                return
+            if key_name.lower() == 'escape':
+                dlg.after(0, dlg.destroy)
+                return
+            if key_name.lower() == 'delete':
+                hotkeys.assign(name, '')
+                def _after_clear():
+                    dlg.destroy()
+                    refresh_list(select_name=name)
+                    _set_status(f'Hotkey cleared for "{name}".', _DIM)
+                    if on_profiles_changed:
+                        on_profiles_changed()
+                dlg.after(0, _after_clear)
+                return
+            hotkeys.assign(name, key_name)
+            def _after_assign(k=key_name):
+                dlg.destroy()
+                refresh_list(select_name=name)
+                _set_status(f'Hotkey "{k}" assigned to "{name}".', _OK)
+                if on_profiles_changed:
+                    on_profiles_changed()
+            dlg.after(0, _after_assign)
+
+        hotkeys.capture_next_key(_on_key)
+
+        def _cancel():
+            cancelled[0] = True
+            dlg.destroy()
+
+        _button(dlg, 'Cancel', _cancel).pack(pady=(0, 12))
+        dlg.protocol('WM_DELETE_WINDOW', _cancel)
+
+    for text, cmd, accent in [
+        ('Save Current', cmd_save,     False),
+        ('Apply',        cmd_apply,    True),
+        ('Edit...',      cmd_edit,     False),
+        ('Hotkey...',    cmd_hotkey,   False),
+        ('Rename',       cmd_rename,   False),
+        ('Delete',       cmd_delete,   False),
+    ]:
+        _button(bottom, text, cmd, accent=accent).pack(side='left', padx=(0, 6))
+
+    if on_quit:
+        def cmd_quit():
+            if messagebox.askyesno('Quit', 'Quit Setup Switcher?', parent=win):
+                on_close()
+                on_quit()
+        _button(bottom, 'Quit', cmd_quit).pack(side='right', padx=(6, 0))
+
+    startup_var = tk.BooleanVar(value=startup.is_enabled())
+
+    def _toggle_startup():
+        try:
+            if startup_var.get():
+                startup.enable()
+            else:
+                startup.disable()
+        except Exception as exc:
+            show_error('Startup error', str(exc), parent=win)
+            startup_var.set(not startup_var.get())
+
+    tk.Checkbutton(
+        bottom, text='Start with Windows',
+        variable=startup_var, command=_toggle_startup,
+        font=('Segoe UI', 9), bg=_BG, fg=_DIM, selectcolor=_SURFACE,
+        activebackground=_BG, activeforeground=_TEXT, bd=0, highlightthickness=0,
+    ).pack(side='right')
+
+    # ── Cleanup ───────────────────────────────────────────────────────────────
+    def on_close():
+        global _window
+        _window = None
+        if _audio_poll_id[0]:
+            win.after_cancel(_audio_poll_id[0])
+        win.destroy()
+
+    win.protocol('WM_DELETE_WINDOW', on_close)
+    refresh_list()
+    win.focus_force()
+    # Redraw diagram once window is fully laid out
+    win.after(50, lambda: _selected[0] and _show_details(_selected[0]))
+    return win
+
+
+def _font_exists(name):
+    try:
+        import tkinter.font as tkfont
+        return name in tkfont.families()
+    except Exception:
+        return False

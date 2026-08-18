@@ -1,0 +1,75 @@
+{
+  "NoTV": {
+    "monitors": {
+      "\\\\.\\DISPLAY1": {
+        "description": "NVIDIA GeForce RTX 3070 Ti",
+        "width": 3440,
+        "height": 1440,
+        "refresh": 165,
+        "x": 0,
+        "y": 0,
+        "orientation": 0,
+        "primary": true,
+        "active": true
+      },
+      "\\\\.\\DISPLAY2": {
+        "description": "NVIDIA GeForce RTX 3070 Ti",
+        "width": 1920,
+        "height": 1080,
+        "refresh": 60,
+        "x": 796,
+        "y": -1080,
+        "orientation": 0,
+        "primary": false,
+        "active": true
+      }
+    },
+    "dpi": {},
+    "audio": {
+      "id": "{0.0.0.00000000}.{68867020-0dad-4085-9560-a8fad0933f03}",
+      "name": "Speakers (High Definition Audio Device)"
+    }
+  },
+  "TV": {
+    "monitors": {
+      "\\\\.\\DISPLAY1": {
+        "description": "NVIDIA GeForce RTX 3070 Ti",
+        "width": 3440,
+        "height": 1440,
+        "refresh": 165,
+        "x": -3440,
+        "y": 725,
+        "orientation": 0,
+        "primary": false,
+        "active": true
+      },
+      "\\\\.\\DISPLAY2": {
+        "description": "NVIDIA GeForce RTX 3070 Ti",
+        "width": 1920,
+        "height": 1080,
+        "refresh": 60,
+        "x": -2575,
+        "y": -355,
+        "orientation": 0,
+        "primary": false,
+        "active": true
+      },
+      "\\\\.\\DISPLAY3": {
+        "description": "NVIDIA GeForce RTX 3070 Ti",
+        "width": 3840,
+        "height": 2160,
+        "refresh": 60,
+        "x": 0,
+        "y": 0,
+        "orientation": 0,
+        "primary": true,
+        "active": true
+      }
+    },
+    "dpi": {},
+    "audio": {
+      "id": "{0.0.0.00000000}.{68867020-0dad-4085-9560-a8fad0933f03}",
+      "name": "Speakers (High Definition Audio Device)"
+    }
+  }
+}
