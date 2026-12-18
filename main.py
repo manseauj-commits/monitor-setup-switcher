@@ -61,13 +61,23 @@ def _make_icon():
 # ── Profile application (called from tray thread) ────────────────────────────
 
 def _apply_profile(name):
+    # Runs in its own thread: a failed switch can mean several seconds of
+    # waiting for graphics driver resets, which must not block the tray or
+    # the keyboard hook thread that delivers hotkeys.
+    threading.Thread(target=_apply_profile_worker, args=(name,), daemon=True).start()
+
+
+def _apply_profile_worker(name):
     p = profiles.load()
     if name not in p:
         return
     prof = p[name]
     errs = []
     if 'monitors' in prof:
-        errs.extend(monitors.apply(prof['monitors'], prof.get('dpi')))
+        result = monitors.apply_with_recovery(prof['monitors'], prof.get('dpi'))
+        if result is None:
+            return  # another switch is already in progress
+        errs.extend(result)
     if 'audio' in prof:
         err = audio.apply(prof['audio'])
         if err:

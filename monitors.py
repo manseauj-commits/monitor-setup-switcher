@@ -1,5 +1,7 @@
 """Monitor configuration capture and apply via win32api."""
 import ctypes
+import threading
+import time
 import winreg
 
 import win32api
@@ -233,3 +235,103 @@ def apply(monitor_config, dpi_config=None):
         _restore_dpi(dpi_config)
 
     return warnings
+
+
+# ── Verify + graphics-driver reset retry ─────────────────────────────────────
+
+_VK_CONTROL, _VK_SHIFT, _VK_LWIN, _VK_B = 0x11, 0x10, 0x5B, 0x42
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+
+# One apply at a time: a second hotkey press while a reset is in progress is ignored.
+_apply_lock = threading.Lock()
+
+
+def _label(device_name, m):
+    """'DISPLAY3 (3840x2160)': every output shares the GPU's name, so use the port."""
+    return f"{device_name.replace(chr(92), '').lstrip('.')} ({m.get('width')}x{m.get('height')})"
+
+
+def verify(monitor_config):
+    """Return a list of ways the live layout differs from the profile.
+
+    Checks only what reliably sticks after a successful switch: which
+    monitors are on, and their resolution.
+    """
+    problems = []
+    current = get_current()
+    for device_name, m in monitor_config.items():
+        label = _label(device_name, m)
+        cur = current.get(device_name)
+        if m.get('active', True):
+            if not cur or not cur.get('active'):
+                problems.append(f"{label} is not on")
+            elif (cur['width'], cur['height']) != (m['width'], m['height']):
+                problems.append(
+                    f"{label} is {cur['width']}x{cur['height']}, "
+                    f"expected {m['width']}x{m['height']}"
+                )
+            elif m.get('primary') and not cur.get('primary'):
+                problems.append(f"{label} is not the main display")
+        elif cur and cur.get('active'):
+            problems.append(f"{label} should be off")
+    # Monitors the profile leaves out entirely get switched off by apply().
+    for device_name, cur in current.items():
+        if device_name not in monitor_config and cur.get('active'):
+            problems.append(f"{_label(device_name, cur)} should be off")
+    return problems
+
+
+def reset_graphics_driver():
+    """Press Ctrl+Win+Shift+B, Windows' shortcut to restart the graphics driver."""
+    keys = [(_VK_CONTROL, 0), (_VK_LWIN, _KEYEVENTF_EXTENDEDKEY), (_VK_SHIFT, 0), (_VK_B, 0)]
+    kbd = ctypes.windll.user32.keybd_event
+    pressed = []
+    try:
+        for vk, flags in keys:
+            kbd(vk, 0, flags, 0)
+            pressed.append((vk, flags))
+            time.sleep(0.03)
+        time.sleep(0.1)
+    finally:
+        # Always release, so a modifier is never left stuck down.
+        for vk, flags in reversed(pressed):
+            kbd(vk, 0, flags | _KEYEVENTF_KEYUP, 0)
+            time.sleep(0.03)
+
+
+def apply_with_recovery(monitor_config, dpi_config=None, max_resets=2,
+                        settle=1.5, reset_wait=6.0, on_reset=None):
+    """Apply a layout; if it didn't take, reset the graphics driver and retry.
+
+    on_reset(attempt, problems) is called just before each driver reset.
+    Returns a list of warning strings (empty when everything switched cleanly).
+    Returns None if another apply is already running.
+    """
+    if not _apply_lock.acquire(blocking=False):
+        return None
+    try:
+        warnings = apply(monitor_config, dpi_config)
+        time.sleep(settle)
+        problems = verify(monitor_config)
+        resets = 0
+        while problems and resets < max_resets:
+            resets += 1
+            if on_reset:
+                on_reset(resets, problems)
+            reset_graphics_driver()
+            time.sleep(reset_wait)   # screens go black while the driver restarts
+            warnings = apply(monitor_config, dpi_config)
+            time.sleep(settle)
+            problems = verify(monitor_config)
+
+        if problems:
+            note = (f"Still wrong after {resets} graphics driver reset(s):"
+                    if resets else "Layout didn't fully apply:")
+            return warnings + [note] + problems
+        if resets:
+            # Worked in the end: earlier warnings were from the failed attempt.
+            return []
+        return warnings
+    finally:
+        _apply_lock.release()

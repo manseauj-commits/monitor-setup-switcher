@@ -1,4 +1,5 @@
 """Profile management window (tkinter)."""
+import threading
 import tkinter as tk
 from tkinter import simpledialog, messagebox
 
@@ -661,18 +662,54 @@ def _build_window(root, on_profiles_changed, on_quit=None):
             _set_status('Select a profile first.', _DIM)
             return
         prof = _prof_db.get(name, {})
-        errs = []
-        if 'monitors' in prof:
-            errs.extend(monitors.apply(prof['monitors'], prof.get('dpi')))
-        if 'audio' in prof:
-            err = audio.apply(prof['audio'])
-            if err:
-                errs.append(err)
-        if errs:
-            _set_status(f'"{name}" applied with warnings.', _WARN)
-            show_error('Applied with warnings', '\n'.join(errs), parent=win)
-        else:
-            _set_status(f'"{name}" applied successfully.', _OK)
+        # Work happens on a background thread (driver resets can take a while);
+        # it reports through `state`, which this window polls on its own thread.
+        state = {'done': False, 'errs': [], 'busy': False, 'reset': None}
+
+        def _on_reset(attempt, _problems):
+            state['reset'] = attempt
+
+        def _work():
+            try:
+                if 'monitors' in prof:
+                    result = monitors.apply_with_recovery(
+                        prof['monitors'], prof.get('dpi'), on_reset=_on_reset)
+                    if result is None:
+                        state['busy'] = True
+                        return
+                    state['errs'].extend(result)
+                if 'audio' in prof:
+                    err = audio.apply(prof['audio'])
+                    if err:
+                        state['errs'].append(err)
+            except Exception as exc:
+                state['errs'].append(f'Error: {exc}')
+            finally:
+                state['done'] = True
+
+        shown_reset = [None]
+
+        def _check():
+            if not win.winfo_exists():
+                return
+            if state['reset'] != shown_reset[0]:
+                shown_reset[0] = state['reset']
+                _set_status(f'"{name}" didn\'t switch. Resetting graphics driver '
+                            f'(try {state["reset"]})...', _WARN)
+            if not state['done']:
+                win.after(200, _check)
+                return
+            if state['busy']:
+                _set_status('A switch is already in progress.', _DIM)
+            elif state['errs']:
+                _set_status(f'"{name}" applied with warnings.', _WARN)
+                show_error('Applied with warnings', '\n'.join(state['errs']), parent=win)
+            else:
+                _set_status(f'"{name}" applied successfully.', _OK)
+
+        _set_status(f'Applying "{name}"...', _DIM)
+        threading.Thread(target=_work, daemon=True).start()
+        win.after(200, _check)
 
     def cmd_rename():
         name = _selected_name()
