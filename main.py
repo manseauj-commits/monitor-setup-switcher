@@ -9,7 +9,6 @@ Architecture:
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox
 
 import pystray
 from PIL import Image, ImageDraw
@@ -152,7 +151,12 @@ def _poll():
                 ui.show_window(_root, on_profiles_changed=_refresh_menu,
                                on_quit=lambda: _q.put(('quit', None)))
             elif event == 'error':
-                ui.show_error('Setup Switcher', data, parent=_root)
+                # Problems from the tray or a hotkey go in the main window's
+                # console; open the window so they're seen.
+                for i, line in enumerate(data.splitlines()):
+                    ui.log(line if i == 0 else f'  {line}', ui._WARN)
+                ui.show_window(_root, on_profiles_changed=_refresh_menu,
+                               on_quit=lambda: _q.put(('quit', None)))
             elif event == 'quit':
                 if _icon:
                     _icon.stop()

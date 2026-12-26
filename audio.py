@@ -1,4 +1,7 @@
 """Audio device detection and default-device switching via Windows COM."""
+import threading
+import time
+
 import comtypes
 import comtypes.client
 from pycaw.pycaw import AudioUtilities, IMMDeviceEnumerator
@@ -121,12 +124,28 @@ def get_current():
         return {'id': '', 'name': 'Unknown'}
 
 
-def apply(audio_config):
-    """Set the default playback device. Returns an error string or None."""
-    device_id = audio_config.get('id', '')
-    if not device_id:
-        return 'No device ID stored in audio config.'
-    last_exc = None
+def _find_device(audio_config):
+    """Return the connected device for this config, or None.
+
+    Windows re-creates audio endpoints with new IDs (after a graphics driver
+    reset, or when an HDMI screen reconnects), so a saved ID can go stale.
+    Match by ID first, then fall back to the device's name.
+    """
+    devices = get_all_playback()
+    want_id = audio_config.get('id', '')
+    want_name = audio_config.get('name', '')
+    for d in devices:
+        if want_id and d['id'] == want_id:
+            return d
+    for d in devices:
+        if want_name and d['name'] == want_name:
+            return d
+    return None
+
+
+def _set_default(device_id):
+    """Make device_id the default for every role. Raises on failure."""
+    errors = []
     for clsid in _POLICY_CONFIG_CLSIDS:
         try:
             policy = comtypes.client.CreateObject(
@@ -134,9 +153,45 @@ def apply(audio_config):
                 interface=_IPolicyConfig,
                 clsctx=comtypes.CLSCTX_ALL,
             )
-            for role in (_eConsole, _eMultimedia, _eCommunications):
-                policy.SetDefaultEndpoint(device_id, role)
-            return None
         except Exception as exc:
-            last_exc = exc
-    return f'Failed to set audio device: {last_exc}'
+            errors.append(exc)
+            continue  # this Windows version doesn't have this class; try the next
+        # The class exists: a failure here is the real error, so don't mask it.
+        for role in (_eConsole, _eMultimedia, _eCommunications):
+            policy.SetDefaultEndpoint(device_id, role)
+        return
+    raise errors[-1]
+
+
+def apply(audio_config, wait=6.0):
+    """Set the default playback device. Returns an error string or None.
+
+    Waits up to `wait` seconds for the device to appear, since HDMI audio
+    shows up a moment after its screen turns on.
+    """
+    if not audio_config.get('id') and not audio_config.get('name'):
+        return 'No audio device stored in this profile.'
+    # Called from background threads too; make sure COM is set up on this one.
+    com_init = threading.current_thread() is not threading.main_thread()
+    if com_init:
+        try:
+            comtypes.CoInitialize()
+        except OSError:
+            com_init = False
+    try:
+        deadline = time.monotonic() + wait
+        dev = _find_device(audio_config)
+        while dev is None and time.monotonic() < deadline:
+            time.sleep(0.5)
+            dev = _find_device(audio_config)
+        name = audio_config.get('name') or audio_config.get('id')
+        if dev is None:
+            return f'Audio device "{name}" not found. Is it plugged in and turned on?'
+        try:
+            _set_default(dev['id'])
+        except Exception as exc:
+            return f'Failed to set audio device "{name}": {exc}'
+        return None
+    finally:
+        if com_init:
+            comtypes.CoUninitialize()

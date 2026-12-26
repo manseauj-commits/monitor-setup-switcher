@@ -1,7 +1,7 @@
 """Profile management window (tkinter)."""
 import threading
+import time
 import tkinter as tk
-from tkinter import simpledialog, messagebox
 
 from PIL import Image, ImageDraw, ImageTk
 
@@ -45,51 +45,58 @@ def _button(parent, text, command, accent=False):
     return lbl
 
 
-# ── Error dialog (unchanged behaviour) ───────────────────────────────────────
+# ── Console log ───────────────────────────────────────────────────────────────
+# Messages and warnings go to a console under the buttons instead of pop-ups.
+# History is kept here so it survives closing and reopening the window.
+
+_LOG_MAX = 500
+_log_lines = []        # (timestamp, message, color)
+_log_widget = [None]   # the console Text widget while the window is open
+
+
+def _write_line(widget, stamp, message, color):
+    widget.configure(state='normal')
+    widget.insert('end', f'{stamp}  ', ('time',))
+    tag = f'c{color}'
+    widget.tag_configure(tag, foreground=color)
+    widget.insert('end', message.rstrip() + '\n', (tag,))
+    widget.configure(state='disabled')
+    widget.see('end')
+
+
+def log(message, color=None):
+    """Add a line to the console. Call from the Tk thread only."""
+    color = color or _DIM
+    stamp = time.strftime('%H:%M:%S')
+    _log_lines.append((stamp, message, color))
+    del _log_lines[:-_LOG_MAX]
+    w = _log_widget[0]
+    if w is not None:
+        try:
+            _write_line(w, stamp, message, color)
+        except tk.TclError:
+            _log_widget[0] = None
+
 
 def show_error(title, message, parent=None):
-    dlg = tk.Toplevel(parent)
-    dlg.title(title)
-    dlg.configure(bg=_BG)
-    dlg.resizable(False, False)
-    dlg.grab_set()
-
-    tk.Label(dlg, text=message, font=('Segoe UI', 9), justify='left',
-             wraplength=380, padx=16, pady=14,
-             bg=_BG, fg=_TEXT).pack()
-
-    sep = tk.Frame(dlg, height=1, bg=_BORDER)
-    sep.pack(fill='x')
-
-    bar = tk.Frame(dlg, bg=_BG)
-    bar.pack(fill='x', padx=12, pady=10)
-
-    def copy():
-        dlg.clipboard_clear()
-        dlg.clipboard_append(message)
-
-    _button(bar, 'Copy', copy).pack(side='left')
-    _button(bar, 'OK', dlg.destroy, accent=True).pack(side='right')
-
-    dlg.bind('<Return>', lambda _e: dlg.destroy())
-    dlg.wait_window()
+    """Kept for callers outside this file: logs instead of opening a pop-up."""
+    log(f'{title}: {message}' if title else message, _WARN)
 
 
 # ── Main window ───────────────────────────────────────────────────────────────
 
-def open_edit_dialog(parent_win, profile_name, on_saved):
-    """Dialog for manually editing every field of a saved profile."""
+def build_editor(host, profile_name, on_saved, on_close):
+    """Form for editing every field of a saved profile, built inside `host`
+    (a frame in the main window). Calls on_close() when it should go away."""
     p = profiles.load()
     if profile_name not in p:
+        on_close()
         return
     prof = p[profile_name]
 
-    dlg = tk.Toplevel(parent_win)
-    dlg.title(f'Edit — {profile_name}')
-    dlg.configure(bg=_BG)
-    dlg.geometry('520x540')
-    dlg.resizable(True, True)
-    dlg.grab_set()
+    dlg = host
+    tk.Label(dlg, text=f'EDIT  ·  {profile_name}', font=('Segoe UI', 7, 'bold'),
+             bg=_PANEL, fg=_DIM, padx=10, pady=8).pack(side='top', anchor='w')
 
     # ── Scrollable body ───────────────────────────────────────────────────────
     body = tk.Frame(dlg, bg=_BG)
@@ -217,9 +224,10 @@ def open_edit_dialog(parent_win, profile_name, on_saved):
         _option_menu(arow, audio_device_var, names).pack(fill='x')
 
     # ── Save / Cancel ─────────────────────────────────────────────────────────
-    tk.Frame(dlg, height=1, bg=_BORDER).pack(fill='x')
-    btn_bar = tk.Frame(dlg, bg=_BG)
-    btn_bar.pack(fill='x', padx=12, pady=8)
+    # Packed ahead of the body so the buttons stay visible in a short window.
+    btn_bar = tk.Frame(dlg, bg=_PANEL)
+    btn_bar.pack(side='bottom', fill='x', padx=12, pady=8, before=body)
+    tk.Frame(dlg, height=1, bg=_BORDER).pack(side='bottom', fill='x', before=body)
 
     def _save():
         new_mons = {}
@@ -239,9 +247,7 @@ def open_edit_dialog(parent_win, profile_name, on_saved):
                         'active':      v['active_var'].get(),
                     }
                 except ValueError:
-                    show_error('Invalid value',
-                               f'{dev_name}: all numeric fields must be integers.',
-                               parent=dlg)
+                    err_var.set(f'{dev_name}: numbers only, please.')
                     return
 
         latest = profiles.load()
@@ -254,12 +260,14 @@ def open_edit_dialog(parent_win, profile_name, on_saved):
             if dev:
                 latest[profile_name]['audio'] = {'id': dev['id'], 'name': dev['name']}
         profiles.save(latest)
+        on_close()
         on_saved()
-        dlg.destroy()
 
-    _button(btn_bar, 'Cancel', dlg.destroy).pack(side='left')
+    _button(btn_bar, 'Cancel', on_close).pack(side='left')
     _button(btn_bar, 'Save', _save, accent=True).pack(side='right')
-    dlg.wait_window()
+    err_var = tk.StringVar()
+    tk.Label(btn_bar, textvariable=err_var, font=('Segoe UI', 9),
+             bg=_PANEL, fg=_WARN).pack(side='right', padx=10)
 
 
 def show_window(root, on_profiles_changed=None, on_quit=None):
@@ -365,8 +373,8 @@ def _make_header_icon(size=28):
 def _build_window(root, on_profiles_changed, on_quit=None):
     win = tk.Toplevel(root)
     win.title('Setup Switcher')
-    win.geometry('760x500')
-    win.minsize(560, 380)
+    win.geometry('760x620')
+    win.minsize(560, 500)
     win.configure(bg=_BG)
 
     # ── Header ────────────────────────────────────────────────────────────────
@@ -380,24 +388,91 @@ def _build_window(root, on_profiles_changed, on_quit=None):
     hdr_lbl.pack(side='left')
 
     # ── Footer (packed before content so expand=True doesn't swallow it) ──────
-    status_var = tk.StringVar()
-    status_lbl = tk.Label(win, textvariable=status_var, font=('Segoe UI', 9),
-                          anchor='w', padx=14, pady=3, bg=_BG, fg=_DIM)
-    status_lbl.pack(side='bottom', fill='x')
+    console_box = tk.Frame(win, bg=_BG)
+    console_box.pack(side='bottom', fill='x', padx=12, pady=(0, 10))
+    console = tk.Text(console_box, height=7, wrap='word', font=('Consolas', 9),
+                      bg='#111111', fg=_TEXT, relief='flat', bd=0, padx=8, pady=6,
+                      highlightthickness=1, highlightbackground=_BORDER,
+                      cursor='arrow', state='disabled')
+    console_sb = tk.Scrollbar(console_box, orient='vertical', command=console.yview)
+    console.configure(yscrollcommand=console_sb.set)
+    console_sb.pack(side='right', fill='y')
+    console.pack(side='left', fill='both', expand=True)
+    console.tag_configure('time', foreground='#5A5A5A')
+    # Read-only, but text can still be selected and copied with Ctrl+C.
+    console.bind('<Button-1>', lambda _e: console.focus_set())
+    for _stamp, _msg, _color in _log_lines:
+        _write_line(console, _stamp, _msg, _color)
+    _log_widget[0] = console
+
+    # Answer bar: questions (names, confirmations, hotkey capture) appear
+    # here, between the buttons and the console, instead of in pop-ups.
+    prompt = tk.Frame(win, bg='#1E2A36', highlightthickness=1,
+                      highlightbackground=_ACCENT)
+    _prompt_cancel = [None]
+
+    def _prompt_close():
+        cb = _prompt_cancel[0]
+        _prompt_cancel[0] = None
+        for w in prompt.winfo_children():
+            w.destroy()
+        prompt.pack_forget()
+        if cb:
+            cb()
+
+    def _prompt_open(text, on_cancel=None):
+        """Show the bar with `text`; returns the row to add controls to."""
+        _prompt_close()
+        _prompt_cancel[0] = on_cancel
+        prompt.pack(side='bottom', fill='x', padx=12, pady=(0, 8), after=console_box)
+        tk.Label(prompt, text=text, font=('Segoe UI', 9), bg='#1E2A36', fg=_TEXT,
+                 padx=10, pady=8).pack(side='left')
+        return prompt
+
+    def _prompt_buttons(ok_text, on_ok, accent=True):
+        _button(prompt, 'Cancel', _prompt_close).pack(side='right', padx=(0, 8), pady=6)
+        _button(prompt, ok_text, on_ok, accent=accent).pack(side='right', padx=(0, 6), pady=6)
+
+    def ask_text(question, initial, on_ok):
+        _prompt_open(question)
+        var = tk.StringVar(value=initial)
+        ent = tk.Entry(prompt, textvariable=var, width=28, bg=_SURFACE, fg=_TEXT,
+                       insertbackground=_TEXT, relief='flat', font=('Segoe UI', 9),
+                       highlightbackground=_BORDER, highlightthickness=1)
+        ent.pack(side='left', padx=(0, 8))
+
+        def ok():
+            value = var.get().strip()
+            if not value:
+                return
+            _prompt_close()
+            on_ok(value)
+
+        _prompt_buttons('OK', ok)
+        ent.bind('<Return>', lambda _e: ok())
+        ent.bind('<Escape>', lambda _e: _prompt_close())
+        ent.focus_set()
+        ent.select_range(0, 'end')
+
+    def confirm(question, ok_text, on_ok):
+        _prompt_open(question)
+
+        def ok():
+            _prompt_close()
+            on_ok()
+
+        _prompt_buttons(ok_text, ok)
+        prompt.focus_set()
+        prompt.bind('<Return>', lambda _e: ok())
+        prompt.bind('<Escape>', lambda _e: _prompt_close())
 
     bottom = tk.Frame(win, bg=_BG)
-    bottom.pack(side='bottom', fill='x', padx=12, pady=(8, 4))
+    bottom.pack(side='bottom', fill='x', padx=12, pady=(8, 8))
 
     tk.Frame(win, height=1, bg=_BORDER).pack(side='bottom', fill='x')
 
-    _safter = [None]
-
     def _set_status(msg, color=_DIM):
-        if _safter[0]:
-            win.after_cancel(_safter[0])
-        status_var.set(msg)
-        status_lbl.configure(fg=color)
-        _safter[0] = win.after(5000, lambda: status_var.set(''))
+        log(msg, color)
 
     # ── Audio quick-select strip ──────────────────────────────────────────────
     tk.Frame(win, height=1, bg=_BORDER).pack(side='top', fill='x')
@@ -525,6 +600,8 @@ def _build_window(root, on_profiles_changed, on_quit=None):
     def _list_click(e):
         idx = _list_idx(e.y)
         if 0 <= idx < len(_items):
+            if _editing[0] and _editing[0] != _items[idx]:
+                _close_editor()
             _selected[0] = _items[idx]
             _list_draw()
             _show_details(_selected[0])
@@ -579,6 +656,16 @@ def _build_window(root, on_profiles_changed, on_quit=None):
         wrap='word', padx=12, pady=8, insertbackground=_TEXT,
     )
     detail.pack(fill='both', expand=True)
+
+    # The edit form covers the details panel while it's open.
+    edit_host = tk.Frame(right_panel, bg=_PANEL)
+    _editing = [None]
+
+    def _close_editor():
+        _editing[0] = None
+        for w in edit_host.winfo_children():
+            w.destroy()
+        edit_host.place_forget()
 
     # ── Helpers ───────────────────────────────────────────────────────────────
     def refresh_list(select_name=None):
@@ -643,10 +730,9 @@ def _build_window(root, on_profiles_changed, on_quit=None):
 
     # ── Commands ──────────────────────────────────────────────────────────────
     def cmd_save():
-        name = simpledialog.askstring('Save Profile', 'Profile name:', parent=win)
-        if not name or not name.strip():
-            return
-        name = name.strip()
+        ask_text('Save current setup as:', _selected_name() or '', _do_save)
+
+    def _do_save(name):
         p = profiles.load()
         p[name] = {'monitors': monitors.get_current(),
                    'dpi': monitors.get_dpi(), 'audio': audio.get_current()}
@@ -702,8 +788,9 @@ def _build_window(root, on_profiles_changed, on_quit=None):
             if state['busy']:
                 _set_status('A switch is already in progress.', _DIM)
             elif state['errs']:
-                _set_status(f'"{name}" applied with warnings.', _WARN)
-                show_error('Applied with warnings', '\n'.join(state['errs']), parent=win)
+                _set_status(f'"{name}" applied with warnings:', _WARN)
+                for err in state['errs']:
+                    _set_status(f'  {err}', _WARN)
             else:
                 _set_status(f'"{name}" applied successfully.', _OK)
 
@@ -714,41 +801,59 @@ def _build_window(root, on_profiles_changed, on_quit=None):
     def cmd_rename():
         name = _selected_name()
         if not name:
+            _set_status('Select a profile first.', _DIM)
             return
-        new = simpledialog.askstring('Rename', f'New name for "{name}":',
-                                     initialvalue=name, parent=win)
-        if not new or not new.strip() or new.strip() == name:
-            return
-        new = new.strip()
-        p = profiles.load()
-        p[new] = p.pop(name)
-        profiles.save(p)
-        refresh_list(select_name=new)
-        if on_profiles_changed:
-            on_profiles_changed()
+
+        def do(new):
+            if new == name:
+                return
+            p = profiles.load()
+            if new in p:
+                _set_status(f'A profile called "{new}" already exists.', _WARN)
+                return
+            p[new] = p.pop(name)
+            profiles.save(p)
+            _close_editor()
+            refresh_list(select_name=new)
+            if on_profiles_changed:
+                on_profiles_changed()
+            _set_status(f'Renamed "{name}" to "{new}".', _DIM)
+
+        ask_text(f'Rename "{name}" to:', name, do)
 
     def cmd_delete():
         name = _selected_name()
         if not name:
+            _set_status('Select a profile first.', _DIM)
             return
-        if not messagebox.askyesno('Delete', f'Delete "{name}"?', parent=win):
-            return
-        p = profiles.load()
-        p.pop(name, None)
-        profiles.save(p)
-        _selected[0] = None
-        refresh_list()
-        if on_profiles_changed:
-            on_profiles_changed()
+
+        def do():
+            p = profiles.load()
+            p.pop(name, None)
+            profiles.save(p)
+            _close_editor()
+            _selected[0] = None
+            refresh_list()
+            if on_profiles_changed:
+                on_profiles_changed()
+            _set_status(f'Deleted "{name}".', _DIM)
+
+        confirm(f'Delete "{name}"?', 'Delete', do)
 
     def cmd_edit():
         name = _selected_name()
         if not name:
             _set_status('Select a profile first.', _DIM)
             return
-        open_edit_dialog(win, name,
-                         on_saved=lambda: (refresh_list(select_name=name),
-                                           on_profiles_changed and on_profiles_changed()))
+        _close_editor()
+        _prompt_close()
+        _editing[0] = name
+        edit_host.place(x=0, y=0, relwidth=1, relheight=1)
+        build_editor(edit_host, name,
+                     on_saved=lambda: (refresh_list(select_name=name),
+                                       on_profiles_changed and on_profiles_changed(),
+                                       _set_status(f'Saved changes to "{name}".', _OK)),
+                     on_close=_close_editor)
 
     def cmd_hotkey():
         name = _selected_name()
@@ -756,62 +861,49 @@ def _build_window(root, on_profiles_changed, on_quit=None):
             _set_status('Select a profile first.', _DIM)
             return
         if not hotkeys.is_available():
-            show_error(
-                'Hotkeys unavailable',
-                'The "keyboard" package is not installed.\n\nRun:  pip install keyboard',
-                parent=win,
-            )
+            _set_status('Hotkeys unavailable: the "keyboard" package is not installed. '
+                        'Run: pip install keyboard', _WARN)
             return
 
-        dlg = tk.Toplevel(win)
-        dlg.title('Assign Hotkey')
-        dlg.configure(bg=_BG)
-        dlg.geometry('340x150')
-        dlg.resizable(False, False)
-        dlg.grab_set()
-
-        msg_var = tk.StringVar(value=f'Press a key to assign to "{name}"…\n(Esc to cancel  ·  Delete to clear)')
-        tk.Label(dlg, textvariable=msg_var, font=('Segoe UI', 10),
-                 bg=_BG, fg=_TEXT, justify='center', wraplength=300,
-                 pady=20).pack(expand=True)
-
         cancelled = [False]
+        _prompt_open(f'Press a key for "{name}"…   (Esc to cancel · Delete to clear)',
+                     on_cancel=lambda: cancelled.__setitem__(0, True))
+
+        def _finish(after):
+            # Called on the keyboard thread: hand back to the Tk thread.
+            def run():
+                if cancelled[0]:
+                    return
+                _prompt_cancel[0] = None
+                _prompt_close()
+                after()
+            win.after(0, run)
 
         def _on_key(key_name):
-            if cancelled[0]:
-                return
-            if key_name is None:
+            if cancelled[0] or key_name is None:
                 return
             if key_name.lower() == 'escape':
-                dlg.after(0, dlg.destroy)
+                _finish(lambda: None)
                 return
             if key_name.lower() == 'delete':
                 hotkeys.assign(name, '')
                 def _after_clear():
-                    dlg.destroy()
                     refresh_list(select_name=name)
                     _set_status(f'Hotkey cleared for "{name}".', _DIM)
                     if on_profiles_changed:
                         on_profiles_changed()
-                dlg.after(0, _after_clear)
+                _finish(_after_clear)
                 return
             hotkeys.assign(name, key_name)
             def _after_assign(k=key_name):
-                dlg.destroy()
                 refresh_list(select_name=name)
                 _set_status(f'Hotkey "{k}" assigned to "{name}".', _OK)
                 if on_profiles_changed:
                     on_profiles_changed()
-            dlg.after(0, _after_assign)
+            _finish(_after_assign)
 
+        _button(prompt, 'Cancel', _prompt_close).pack(side='right', padx=(0, 8), pady=6)
         hotkeys.capture_next_key(_on_key)
-
-        def _cancel():
-            cancelled[0] = True
-            dlg.destroy()
-
-        _button(dlg, 'Cancel', _cancel).pack(pady=(0, 12))
-        dlg.protocol('WM_DELETE_WINDOW', _cancel)
 
     for text, cmd, accent in [
         ('Save Current', cmd_save,     False),
@@ -825,9 +917,10 @@ def _build_window(root, on_profiles_changed, on_quit=None):
 
     if on_quit:
         def cmd_quit():
-            if messagebox.askyesno('Quit', 'Quit Setup Switcher?', parent=win):
+            def do():
                 on_close()
                 on_quit()
+            confirm('Quit Setup Switcher?', 'Quit', do)
         _button(bottom, 'Quit', cmd_quit).pack(side='right', padx=(6, 0))
 
     startup_var = tk.BooleanVar(value=startup.is_enabled())
@@ -839,7 +932,7 @@ def _build_window(root, on_profiles_changed, on_quit=None):
             else:
                 startup.disable()
         except Exception as exc:
-            show_error('Startup error', str(exc), parent=win)
+            _set_status(f'Startup error: {exc}', _WARN)
             startup_var.set(not startup_var.get())
 
     tk.Checkbutton(
@@ -853,6 +946,7 @@ def _build_window(root, on_profiles_changed, on_quit=None):
     def on_close():
         global _window
         _window = None
+        _log_widget[0] = None
         if _audio_poll_id[0]:
             win.after_cancel(_audio_poll_id[0])
         win.destroy()
