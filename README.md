@@ -42,3 +42,7 @@ python cli.py apply "TV"      # switch to a profile
 ```
 
 Both print one line of JSON. `apply` exits with code 1 if the switch didn't work. [PC Console Turbo GT](https://github.com/manseauj-commits/pc-console-turbo-gt) can use this to switch profiles.
+
+## License
+
+[MIT](LICENSE)
